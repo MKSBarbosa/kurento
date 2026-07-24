@@ -18,6 +18,9 @@
 var ws = new WebSocket('wss://' + location.host + '/one2many');
 var video;
 var webRtcPeer;
+var role;
+var STATS_INTERVAL_MS = 5000;
+var statsInterval;
 
 window.onload = function() {
 	console = new Console();
@@ -76,11 +79,20 @@ function viewerResponse(message) {
 
 function presenter() {
 	if (!webRtcPeer) {
+		role = 'presenter';
 		showSpinner(video);
 
 		var options = {
 			localVideo: video,
-			onicecandidate : onIceCandidate
+			onicecandidate : onIceCandidate,
+			mediaConstraints: {
+				audio: true,
+				video: {
+					width: 1280,
+					height: 720,
+					framerate: 30
+				}
+			}
 	    }
 
 		webRtcPeer = kurentoUtils.WebRtcPeer.WebRtcPeerSendonly(options, function(error) {
@@ -88,6 +100,8 @@ function presenter() {
 
 			this.generateOffer(onOfferPresenter);
 		});
+
+		startStatsReporting();
 	}
 }
 
@@ -103,6 +117,7 @@ function onOfferPresenter(error, offerSdp) {
 
 function viewer() {
 	if (!webRtcPeer) {
+		role = 'viewer';
 		showSpinner(video);
 
 		var options = {
@@ -115,6 +130,8 @@ function viewer() {
 
 			this.generateOffer(onOfferViewer);
 		});
+
+		startStatsReporting();
 	}
 }
 
@@ -153,7 +170,69 @@ function dispose() {
 		webRtcPeer.dispose();
 		webRtcPeer = null;
 	}
+	role = null;
+	stopStatsReporting();
 	hideSpinner(video);
+}
+
+// Complements the server-side stats: the Kurento Media Server only sees each
+// leg from its own side, so it can't compute RTT for the presenter (it never
+// sends media there, so it never gets a Sender Report to derive RTT from) nor
+// jitter for a viewer (jitter is calculated by whoever receives the video,
+// i.e. the viewer's own browser). It also never reports frame resolution at
+// all. All of that does exist in this browser's own getStats(), so we forward
+// it to the server to complete the picture. Resolution is read from the
+// outbound/inbound-rtp report (the resolution actually being encoded/decoded
+// for the call), not from the local <video> element - a local preview always
+// shows the raw camera capture, even if the encoder later downscales it to
+// fit the available bandwidth.
+function startStatsReporting() {
+	stopStatsReporting();
+	statsInterval = setInterval(reportClientStats, STATS_INTERVAL_MS);
+}
+
+function stopStatsReporting() {
+	if (statsInterval) {
+		clearInterval(statsInterval);
+		statsInterval = null;
+	}
+}
+
+function reportClientStats() {
+	if (!webRtcPeer || !webRtcPeer.peerConnection) return;
+
+	webRtcPeer.peerConnection.getStats(null).then(function(stats) {
+		var message = {
+			id : 'reportClientStats',
+			role : role
+		};
+
+		stats.forEach(function(report) {
+			var kind = report.kind || report.mediaType;
+			if (kind !== 'video') return;
+
+			if (role === 'presenter' && report.type === 'remote-inbound-rtp') {
+				message.rttMs = (report.roundTripTime * 1000).toFixed(2);
+			} else if (role === 'presenter' && report.type === 'outbound-rtp') {
+				if (report.frameWidth && report.frameHeight) {
+					message.width = report.frameWidth;
+					message.height = report.frameHeight;
+				}
+			} else if (role === 'viewer' && report.type === 'inbound-rtp') {
+				message.jitterMs = (report.jitter * 1000).toFixed(2);
+				if (report.frameWidth && report.frameHeight) {
+					message.width = report.frameWidth;
+					message.height = report.frameHeight;
+				}
+			}
+		});
+
+		if (message.rttMs || message.jitterMs || message.width) {
+			sendMessage(message);
+		}
+	}).catch(function(error) {
+		console.error('Error getting local stats: ', error);
+	});
 }
 
 function sendMessage(message) {

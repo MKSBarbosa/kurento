@@ -48,6 +48,16 @@ var kurentoClient = null;
 var presenter = null;
 var viewers = [];
 var noPresenterMessage = 'No active presenter. Try again later...';
+var STATS_INTERVAL_MS = 5000;
+var lastByteCounts = {};
+
+// KMS defaults are very conservative (MaxVideoSendBandwidth = 500 kbps), which
+// caps the media it relays out to each viewer well below what a modern
+// camera/network can do. Bandwidth params must be set before SDP negotiation
+// and can't change afterwards, so these are applied right after each
+// WebRtcEndpoint is created.
+var MAX_VIDEO_BANDWIDTH_KBPS = 12000;
+var MIN_VIDEO_BANDWIDTH_KBPS = 2000;
 
 /*
  * Server startup
@@ -135,6 +145,10 @@ wss.on('connection', function(ws) {
             onIceCandidate(sessionId, message.candidate);
             break;
 
+        case 'reportClientStats':
+            onReportClientStats(sessionId, message);
+            break;
+
         default:
             ws.send(JSON.stringify({
                 id : 'error',
@@ -178,7 +192,9 @@ function startPresenter(sessionId, ws, sdpOffer, callback) {
 	presenter = {
 		id : sessionId,
 		pipeline : null,
-		webRtcEndpoint : null
+		webRtcEndpoint : null,
+		resolution : null,
+		clientRttMs : null
 	}
 
 	getKurentoClient(function(error, kurentoClient) {
@@ -216,6 +232,9 @@ function startPresenter(sessionId, ws, sdpOffer, callback) {
 				}
 
 				presenter.webRtcEndpoint = webRtcEndpoint;
+
+                webRtcEndpoint.setMaxVideoRecvBandwidth(MAX_VIDEO_BANDWIDTH_KBPS);
+                webRtcEndpoint.setMinVideoRecvBandwidth(MIN_VIDEO_BANDWIDTH_KBPS);
 
                 if (candidatesQueue[sessionId]) {
                     while(candidatesQueue[sessionId].length) {
@@ -272,8 +291,13 @@ function startViewer(sessionId, ws, sdpOffer, callback) {
 		}
 		viewers[sessionId] = {
 			"webRtcEndpoint" : webRtcEndpoint,
-			"ws" : ws
+			"ws" : ws,
+			"resolution" : null,
+			"clientJitterMs" : null
 		}
+
+		webRtcEndpoint.setMaxVideoSendBandwidth(MAX_VIDEO_BANDWIDTH_KBPS);
+		webRtcEndpoint.setMinVideoSendBandwidth(MIN_VIDEO_BANDWIDTH_KBPS);
 
 		if (presenter === null) {
 			stop(sessionId);
@@ -342,14 +366,17 @@ function stop(sessionId) {
 					id : 'stopCommunication'
 				}));
 			}
+			delete lastByteCounts['Viewer ' + i];
 		}
 		presenter.pipeline.release();
 		presenter = null;
 		viewers = [];
+		delete lastByteCounts['Presenter'];
 
 	} else if (viewers[sessionId]) {
 		viewers[sessionId].webRtcEndpoint.release();
 		delete viewers[sessionId];
+		delete lastByteCounts['Viewer ' + sessionId];
 	}
 
 	clearCandidatesQueue(sessionId);
@@ -358,6 +385,126 @@ function stop(sessionId) {
         console.log('Closing kurento client');
         kurentoClient.close();
         kurentoClient = null;
+    }
+}
+
+// This KMS build only ever reports StatsType 'inboundrtp' and 'outboundrtp'
+// for WebRTC endpoints ('track' and 'candidatepair' reports, which would carry
+// resolution and ICE-level RTT/throughput, are never generated - see
+// BaseRtpEndpointImpl.cpp). So:
+//  - The presenter's endpoint only *receives* media -> 'inboundrtp': jitter,
+//    packetsLost, bytesReceived. No RTT (a pure receiver never computes it).
+//  - Each viewer's endpoint only *sends* media -> 'outboundrtp': packetsLost,
+//    bytesSent, roundTripTime. No jitter (that's the receiving browser's job).
+// Throughput is not exposed directly either, so it's derived here from the
+// byte counters between two consecutive polls.
+function computeThroughputKbps(key, bytes) {
+    var now = Date.now();
+    var previous = lastByteCounts[key];
+    lastByteCounts[key] = { bytes : bytes, time : now };
+
+    if (!previous) {
+        return null;
+    }
+
+    var deltaSeconds = (now - previous.time) / 1000;
+    if (deltaSeconds <= 0) {
+        return null;
+    }
+
+    var deltaBits = (bytes - previous.bytes) * 8;
+    return (deltaBits / deltaSeconds / 1000).toFixed(2);
+}
+
+// `extra` fills the gaps the KMS-side report structurally can't have:
+// clientRttMs comes from the presenter's own browser (via its
+// 'remote-inbound-rtp' report, fed by the RTCP Receiver Reports the KMS sends
+// back), clientJitterMs comes from each viewer's own browser (via its
+// 'inbound-rtp' report, since jitter is computed by whoever receives media).
+function logWebRtcStats(label, webRtcEndpoint, extra) {
+    extra = extra || {};
+
+    webRtcEndpoint.getStats('VIDEO', function(error, stats) {
+        if (error) {
+            console.error('[Stats][' + label + '] Error getting stats: ' + error);
+            return;
+        }
+
+        var jitterMs = null;
+        var jitterSource = 'KMS';
+        var packetsLost = null;
+        var rttMs = null;
+        var rttSource = 'KMS';
+        var throughputKbps = null;
+
+        for (var id in stats) {
+            var report = stats[id];
+
+            switch (report.type) {
+            case 'inboundrtp':
+                jitterMs = (report.jitter * 1000).toFixed(2);
+                packetsLost = report.packetsLost;
+                throughputKbps = computeThroughputKbps(label, report.bytesReceived);
+                break;
+
+            case 'outboundrtp':
+                packetsLost = report.packetsLost;
+                rttMs = (report.roundTripTime * 1000).toFixed(2);
+                throughputKbps = computeThroughputKbps(label, report.bytesSent);
+                break;
+            }
+        }
+
+        if (jitterMs === null && extra.clientJitterMs != null) {
+            jitterMs = extra.clientJitterMs;
+            jitterSource = 'navegador';
+        }
+
+        if (rttMs === null && extra.clientRttMs != null) {
+            rttMs = extra.clientRttMs;
+            rttSource = 'navegador';
+        }
+
+        console.log('[Stats][' + label + '] '
+            + 'Resolution: ' + (extra.resolution || 'N/A') + ' | '
+            + 'Jitter: ' + (jitterMs !== null ? jitterMs + ' ms (' + jitterSource + ')' : 'N/A') + ' | '
+            + 'Packets lost: ' + (packetsLost !== null ? packetsLost : 'N/A') + ' | '
+            + 'RTT: ' + (rttMs !== null ? rttMs + ' ms (' + rttSource + ')' : 'N/A') + ' | '
+            + 'Throughput: ' + (throughputKbps !== null ? throughputKbps + ' kbps' : 'N/A'));
+    });
+}
+
+// Periodically logs stats for the presenter and every connected viewer.
+function logAllStats() {
+    if (presenter && presenter.webRtcEndpoint) {
+        logWebRtcStats('Presenter', presenter.webRtcEndpoint, {
+            resolution : presenter.resolution,
+            clientRttMs : presenter.clientRttMs
+        });
+    }
+
+    for (var sessionId in viewers) {
+        var viewer = viewers[sessionId];
+        if (viewer && viewer.webRtcEndpoint) {
+            logWebRtcStats('Viewer ' + sessionId, viewer.webRtcEndpoint, {
+                resolution : viewer.resolution || presenter.resolution,
+                clientJitterMs : viewer.clientJitterMs
+            });
+        }
+    }
+}
+
+setInterval(logAllStats, STATS_INTERVAL_MS);
+
+function onReportClientStats(sessionId, message) {
+    var resolution = (message.width && message.height) ? (message.width + 'x' + message.height) : null;
+
+    if (message.role === 'presenter' && presenter && presenter.id === sessionId) {
+        if (message.rttMs != null) presenter.clientRttMs = message.rttMs;
+        if (resolution) presenter.resolution = resolution;
+    } else if (message.role === 'viewer' && viewers[sessionId]) {
+        if (message.jitterMs != null) viewers[sessionId].clientJitterMs = message.jitterMs;
+        if (resolution) viewers[sessionId].resolution = resolution;
     }
 }
 
